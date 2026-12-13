@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>在线客服</title>
+  <style>
+    *{box-sizing:border-box}
+    body{margin:0;padding:24px 14px;min-height:100vh;background:linear-gradient(135deg,#eaf3fe,#fff);font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",Arial,sans-serif;color:#173b68}
+    .panel{max-width:440px;margin:28px auto;padding:26px 20px;background:#fff;border-radius:18px;box-shadow:0 5px 28px #1756a91c;text-align:center}
+    h1{font-size:23px;margin:0 0 22px}
+    .avatar{width:72px;height:72px;border-radius:50%;object-fit:cover;margin:8px auto 14px}
+    #status{min-height:26px;margin:20px 0;color:#1756a9;font-weight:600;overflow-wrap:anywhere}
+    .buttons{display:flex;gap:10px;flex-wrap:wrap;justify-content:center}
+    button{border:0;border-radius:26px;padding:13px 22px;font-size:16px;color:#fff;background:#2685fa}
+    button:disabled{opacity:.5}
+    #hangup{background:#df4545}
+    #sound{background:#159b65;display:none}
+    audio{width:100%;margin-top:16px}
+    details{margin-top:20px;text-align:left;color:#52677f;font-size:13px}
+    pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:230px;overflow:auto;background:#f4f7fb;padding:10px;border-radius:9px;font-size:12px;color:#27384b}
+    .hint{font-size:12px;line-height:1.6;color:#78899c;margin-top:16px}
+  </style>
+</head>
+<body>
+  <main class="panel">
+    <h1>在线客服</h1>
+    <img class="avatar" src="https://randomuser.me/api/portraits/women/44.jpg" alt="客服头像">
+    <div id="status" role="status">准备拨号，请点击开始通话</div>
+    <div class="buttons">
+      <button id="start">开始通话</button>
+      <button id="sound">开启声音</button>
+      <button id="hangup" disabled>挂断</button>
+    </div>
+    <audio id="remoteAudio" autoplay playsinline controls></audio>
+    <details open><summary>连接诊断日志</summary><pre id="logs">页面已加载，等待操作。</pre></details>
+    <p class="hint">请使用 HTTPS 网站并在 iPhone Safari 中打开，允许麦克风权限。若接通后没有声音，请点击“开启声音”。</p>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/jssip@3.0.10/dist/jssip.min.js"></script>
+  <script>
+  (() => {
+    'use strict';
+    const WSS = 'wss://datou.myvnc.com:8089/ws';
+    const SIP_DOMAIN = 'datou.myvnc.com';
+    const SIP_USER = '101';
+    const SIP_PASSWORD = '6b78da6d369af4cae16264b9759f7794';
+    const TARGET = '888888';
+
+    const statusEl = document.getElementById('status');
+    const logsEl = document.getElementById('logs');
+    const startBtn = document.getElementById('start');
+    const hangupBtn = document.getElementById('hangup');
+    const soundBtn = document.getElementById('sound');
+    const remoteAudio = document.getElementById('remoteAudio');
+
+    let ua = null, session = null, registered = false, remoteStream = null;
+
+    function log(message) {
+      const line = new Date().toLocaleTimeString() + '  ' + message;
+      logsEl.textContent += '\\n' + line;
+      logsEl.scrollTop = logsEl.scrollHeight;
+      console.log('[SIP诊断]', message);
+    }
+    function setStatus(message) {
+      statusEl.textContent = message;
+      log(message);
+    }
+    function resetUI(message) {
+      if (message) setStatus(message);
+      startBtn.disabled = false;
+      hangupBtn.disabled = true;
+      soundBtn.style.display = 'none';
+      session = null;
+      remoteStream = null;
+      remoteAudio.srcObject = null;
+    }
+    async function playRemote() {
+      if (!remoteStream) return;
+      remoteAudio.srcObject = remoteStream;
+      remoteAudio.muted = false;
+      remoteAudio.volume = 1;
+      try {
+        await remoteAudio.play();
+        soundBtn.style.display = 'none';
+        log('远端音频播放成功');
+      } catch (e) {
+        soundBtn.style.display = 'inline-block';
+        setStatus('通话已建立，请点击“开启声音”');
+        log('自动播放被 Safari 拦截：' + (e.message || e));
+      }
+    }
+    function attachPeerConnection(pc) {
+      if (!pc || pc.__diagAttached) return;
+      pc.__diagAttached = true;
+      log('已监听 WebRTC PeerConnection');
+      pc.addEventListener('track', event => {
+        log('收到远端媒体轨道：' + event.track.kind);
+        if (event.track.kind !== 'audio') return;
+        if (event.streams && event.streams[0]) {
+          remoteStream = event.streams[0];
+        } else {
+          if (!remoteStream) remoteStream = new MediaStream();
+          remoteStream.addTrack(event.track);
+        }
+        event.track.onunmute = () => playRemote();
+        playRemote();
+      });
+      pc.addEventListener('iceconnectionstatechange', () => {
+        log('ICE 状态：' + pc.iceConnectionState);
+        if (pc.iceConnectionState === 'failed') {
+          setStatus('媒体 ICE 连接失败，请检查 Asterisk RTP/ICE/TURN 配置');
+        }
+      });
+      pc.addEventListener('connectionstatechange', () => {
+        log('PeerConnection：' + pc.connectionState);
+      });
+      pc.addEventListener('icecandidate', e => {
+        if (e.candidate) log('已产生 ICE candidate');
+        else log('ICE candidate 收集完成');
+      });
+    }
+    function makeCall() {
+      if (!ua || !registered) return;
+      setStatus('SIP 注册成功，正在呼叫 888888...');
+      const destination = 'sip:' + TARGET + '@' + SIP_DOMAIN;
+      try {
+        session = ua.call(destination, {
+          mediaConstraints: {audio:true, video:false},
+          pcConfig: {iceServers:[{urls:'stun:stun.l.google.com:19302'}]},
+          rtcOfferConstraints: {offerToReceiveAudio:true, offerToReceiveVideo:false}
+        });
+        log('已调用 ua.call，目标：' + destination);
+        session.on('peerconnection', event => attachPeerConnection(event.peerconnection));
+        if (session.connection) attachPeerConnection(session.connection);
+        session.on('progress', () => setStatus('正在等待对方接听...'));
+        session.on('accepted', () => {
+          setStatus('对方已接听，正在建立媒体连接...');
+          hangupBtn.disabled = false;
+          startBtn.disabled = true;
+          if (session && session.connection) attachPeerConnection(session.connection);
+        });
+        session.on('confirmed', () => {
+          setStatus('通话已确认，等待远端音频...');
+          hangupBtn.disabled = false;
+        });
+        session.on('ended', () => {
+          log('通话结束');
+          if (ua) ua.stop();
+          ua = null;
+          registered = false;
+          resetUI('通话已结束');
+        });
+        session.on('failed', event => {
+          log('呼叫失败：' + JSON.stringify({cause:event.cause, originator:event.originator}));
+          if (ua) ua.stop();
+          ua = null;
+          registered = false;
+          resetUI('呼叫失败：' + (event.cause || '未知原因'));
+        });
+      } catch (e) {
+        log('执行 ua.call 时发生异常：' + (e.message || e));
+        if (ua) ua.stop();
+        ua = null;
+        registered = false;
+        resetUI('拨号异常：' + (e.message || e));
+      }
+    }
+    async function startCall() {
+      if (ua) return;
+      if (!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        setStatus('当前页面不支持麦克风：请使用 HTTPS 并用 Safari 打开');
+        return;
+      }
+      if (!window.JsSIP) {
+        setStatus('JsSIP 加载失败，请检查网络或 CDN');
+        return;
+      }
+      startBtn.disabled = true;
+      setStatus('正在请求麦克风权限...');
+      let stream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({audio:true, video:false});
+        stream.getTracks().forEach(track => track.stop());
+        log('麦克风权限已取得');
+      } catch (e) {
+        log('麦克风权限失败：' + (e.message || e));
+        resetUI('麦克风权限未取得，请允许 Safari 使用麦克风');
+        return;
+      }
+      try {
+        const socket = new JsSIP.WebSocketInterface(WSS);
+        ua = new JsSIP.UA({
+          sockets:[socket],
+          uri:'sip:' + SIP_USER + '@' + SIP_DOMAIN,
+          password:SIP_PASSWORD,
+          display_name:'在线客服',
+          register:true,
+          session_timers:false
+        });
+        ua.on('connecting', () => log('正在连接 SIP WebSocket...'));
+        ua.on('connected', () => setStatus('SIP WebSocket 已连接，正在注册分机 101...'));
+        ua.on('registered', () => {
+          registered = true;
+          log('SIP 注册成功');
+          makeCall();
+        });
+        ua.on('registrationFailed', e => {
+          registered = false;
+          log('SIP 注册失败：' + (e.cause || '未知原因'));
+          if (ua) ua.stop();
+          ua = null;
+          resetUI('SIP 注册失败：' + (e.cause || '请检查账号、密码和服务器'));
+        });
+        ua.on('disconnected', () => {
+          registered = false;
+          log('SIP WebSocket 已断开');
+          if (!session) {
+            ua = null;
+            resetUI('SIP WebSocket 断开，请检查网络');
+          }
+        });
+        log('开始启动 SIP UA');
+        ua.start();
+      } catch (e) {
+        log('SIP 初始化异常：' + (e.message || e));
+        if (ua) ua.stop();
+        ua = null;
+        resetUI('初始化失败：' + (e.message || e));
+      }
+    }
+
+    startBtn.addEventListener('click', startCall);
+    soundBtn.addEventListener('click', playRemote);
+    hangupBtn.addEventListener('click', () => {
+      if (session && !session.isEnded()) session.terminate();
+      else resetUI('已挂断');
+    });
+    window.addEventListener('pagehide', () => {
+      try {
+        if (session && !session.isEnded()) session.terminate();
+        if (ua) ua.stop();
+      } catch (_) {}
+    });
+  })();
+  </script>
+</body>
+</html>
